@@ -1,0 +1,1382 @@
+
+--[[
+    Mushrooming — Autofarm + MushCount v3 (Delta)
+
+    15 hongos:
+    Porcelain Fungus, Caesar's Mushroom, Black Truffle,
+    King Bolete, Hallowroot, Stonemother, Oldvoice,
+    Waxseal Cap, Snow Queen Parasol, Wishing Cap,
+    Black Morel, Knotheart, Stormglass Cap, Stormheart,
+    Firstseed.
+
+    Incluye:
+    - Autofarm y corte con barra de timing
+    - Contador en vivo
+    - Distancia y dirección
+    - Buscador Workspace
+    - Copiar resultados y detalles
+]]
+
+if getgenv().MushFarm then
+    pcall(getgenv().MushFarm)
+end
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local VIM = game:GetService("VirtualInputManager")
+
+local LP = Players.LocalPlayer
+local PlayerGui = LP:WaitForChild("PlayerGui")
+
+--------------------------------------------------------------------
+-- CONFIGURACIÓN
+--------------------------------------------------------------------
+
+local CONFIG = {
+    walkSpeed = 32,
+    reachDist = 7,
+    walkTimeout = 15,
+    stuckAfter = 1.5,
+    scanEvery = 0.5,
+
+    promptWait = 1.5,
+    firstClickDelay = {0.35, 0.7},
+    clickGap = 0.45,
+    fallbackGap = {0.6, 0.9},
+    lead = 0.04,
+    goldPad = 0.12,
+    cutTimeout = 12,
+    blacklistFor = 45,
+
+    counterEvery = 0.5,
+}
+
+local MUSH = {
+    {
+        key = "porcelain",
+        label = "Porcelain Fungus",
+        match = {"porcelainfungus", "porcelain"},
+        hint = "Mossy Hollow (troncos de árbol)"
+    },
+    {
+        key = "caesar",
+        label = "Caesar's Mushroom",
+        match = {"caesarsmushroom", "caesar"},
+        hint = "Amber Glade (suelo, solo de día)"
+    },
+    {
+        key = "truffle",
+        label = "Black Truffle",
+        match = {"blacktruffle"},
+        hint = "Elderdeep (cerca de madrigueras)"
+    },
+    {
+        key = "kingbolete",
+        label = "King Bolete",
+        match = {"kingbolete"},
+        hint = "Amber Glade (suelo)"
+    },
+    {
+        key = "hallowroot",
+        label = "Hallowroot",
+        match = {"hallowroot"},
+        hint = "Gloamwood"
+    },
+    {
+        key = "stonemother",
+        label = "Stonemother",
+        match = {"stonemother"},
+        hint = "Greatwood"
+    },
+    {
+        key = "oldvoice",
+        label = "Oldvoice",
+        match = {"oldvoice"},
+        hint = "The Rootways"
+    },
+    {
+        key = "waxseal",
+        label = "Waxseal Cap",
+        match = {"waxsealcap", "waxseal"},
+        hint = "Exploración"
+    },
+    {
+        key = "snowqueen",
+        label = "Snow Queen Parasol",
+        match = {"snowqueenparasol", "snowqueen"},
+        hint = "Evento navideño"
+    },
+    {
+        key = "wishing",
+        label = "Wishing Cap",
+        match = {"wishingcap", "wishing"},
+        hint = "Evento navideño"
+    },
+    {
+        key = "blackmorel",
+        label = "Black Morel",
+        match = {"blackmorel"},
+        hint = "Otra zona"
+    },
+    {
+        key = "knotheart",
+        label = "Knotheart",
+        match = {"knotheart"},
+        hint = "Otra zona"
+    },
+    {
+        key = "stormglass",
+        label = "Stormglass Cap",
+        match = {"stormglasscap", "stormglass"},
+        hint = "Otra zona"
+    },
+    {
+        key = "stormheart",
+        label = "Stormheart",
+        match = {"stormheart"},
+        hint = "Otra zona"
+    },
+    {
+        key = "firstseed",
+        label = "Firstseed",
+        match = {"firstseed"},
+        hint = "Otra zona"
+    },
+}
+
+local selected = {
+    porcelain = true,
+    caesar = false,
+    truffle = false,
+    kingbolete = false,
+    hallowroot = false,
+    stonemother = false,
+    oldvoice = false,
+    waxseal = false,
+    snowqueen = false,
+    wishing = false,
+    blackmorel = false,
+    knotheart = false,
+    stormglass = false,
+    stormheart = false,
+    firstseed = false,
+}
+
+local state = {
+    alive = true,
+    running = true,
+    picks = 0,
+}
+
+local conns = {}
+local found = {}
+local blacklist = {}
+
+--------------------------------------------------------------------
+-- UTILIDADES
+--------------------------------------------------------------------
+
+local function rnd(t)
+    return t[1] + math.random() * (t[2] - t[1])
+end
+
+local function norm(s)
+    return string.lower(tostring(s)):gsub("[^%a]", "")
+end
+
+local function getRoot()
+    local c = LP.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHum()
+    local c = LP.Character
+    return c and c:FindFirstChildWhichIsA("Humanoid")
+end
+
+local function getPos(inst)
+    if inst:IsA("BasePart") then
+        return inst.Position
+    end
+
+    if inst:IsA("Model") then
+        local ok, p = pcall(function()
+            return inst:GetPivot().Position
+        end)
+        return ok and p or nil
+    end
+end
+
+local function stopWalk()
+    local hum, root = getHum(), getRoot()
+    if hum and root then
+        hum:MoveTo(root.Position)
+    end
+end
+
+local function clickAt(x, y)
+    pcall(function()
+        VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
+        task.wait(0.02)
+        VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
+    end)
+end
+
+local function screenCenter()
+    local cam = Workspace.CurrentCamera
+    return math.floor(cam.ViewportSize.X / 2),
+        math.floor(cam.ViewportSize.Y / 2)
+end
+
+local function guiPoint(obj)
+    local p = obj.AbsolutePosition + obj.AbsoluteSize / 2
+    local y = p.Y
+    local sg = obj:FindFirstAncestorOfClass("ScreenGui")
+
+    if sg and not sg.IgnoreGuiInset then
+        y += GuiService:GetGuiInset().Y
+    end
+
+    return math.floor(p.X), math.floor(y)
+end
+
+local function getDirection(fromPos, toPos)
+    local delta = toPos - fromPos
+
+    local angle = math.deg(math.atan2(delta.X, -delta.Z))
+    local directions = {
+        "N", "NE", "E", "SE",
+        "S", "SO", "O", "NO"
+    }
+
+    local index = math.floor((angle + 22.5) / 45) % 8 + 1
+    return directions[index]
+end
+
+--------------------------------------------------------------------
+-- DETECCIÓN DE HONGOS
+--------------------------------------------------------------------
+
+local function kindOf(inst)
+    local n = norm(inst.Name)
+
+    for _, m in ipairs(MUSH) do
+        for _, pat in ipairs(m.match) do
+            if string.find(n, pat, 1, true) then
+                return m.key
+            end
+        end
+    end
+end
+
+local function inCharacter(inst)
+    for _, p in ipairs(Players:GetPlayers()) do
+        local c = p.Character
+        if c and inst:IsDescendantOf(c) then
+            return true
+        end
+    end
+    return false
+end
+
+local function consider(inst)
+    if not inst.Parent then return end
+
+    if not (inst:IsA("Model") or inst:IsA("BasePart")) then
+        return
+    end
+
+    local k = kindOf(inst)
+    if not k then return end
+
+    local anc = inst.Parent
+
+    while anc and anc ~= Workspace do
+        if anc:IsA("Model") and kindOf(anc) then
+            return
+        end
+        anc = anc.Parent
+    end
+
+    if inCharacter(inst) then return end
+
+    found[inst] = k
+end
+
+task.spawn(function()
+    local n = 0
+
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if not state.alive then return end
+
+        consider(d)
+        n += 1
+
+        if n % 3000 == 0 then
+            task.wait()
+        end
+    end
+end)
+
+table.insert(conns, Workspace.DescendantAdded:Connect(function(d)
+    task.defer(consider, d)
+end))
+
+table.insert(conns, Workspace.DescendantRemoving:Connect(function(d)
+    found[d] = nil
+end))
+
+--------------------------------------------------------------------
+-- INTERFAZ
+--------------------------------------------------------------------
+
+local oldGui = PlayerGui:FindFirstChild("MushFarm")
+if oldGui then oldGui:Destroy() end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "MushFarm"
+gui.ResetOnSpawn = false
+gui.Parent = PlayerGui
+
+local function corner(obj, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius or 8)
+    c.Parent = obj
+end
+
+local function mkFrame(parent, size, pos)
+    local f = Instance.new("Frame")
+    f.Size = size
+    f.Position = pos
+    f.BackgroundColor3 = Color3.fromRGB(24, 27, 26)
+    f.BorderSizePixel = 0
+    f.Parent = parent
+    corner(f, 10)
+    return f
+end
+
+local function mkLabel(parent, text, size, pos, fontSize)
+    local l = Instance.new("TextLabel")
+    l.Size = size
+    l.Position = pos
+    l.BackgroundTransparency = 1
+    l.Font = Enum.Font.Gotham
+    l.TextSize = fontSize or 11
+    l.TextColor3 = Color3.fromRGB(225, 235, 227)
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.TextYAlignment = Enum.TextYAlignment.Center
+    l.Text = text
+    l.Parent = parent
+    return l
+end
+
+local function mkButton(parent, text, pos, size, color)
+    local b = Instance.new("TextButton")
+    b.Position = pos
+    b.Size = size
+    b.BackgroundColor3 = color or Color3.fromRGB(60, 64, 62)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 11
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Text = text
+    b.AutoButtonColor = true
+    b.Parent = parent
+    corner(b, 7)
+    return b
+end
+
+local ON = Color3.fromRGB(45, 92, 58)
+local OFF = Color3.fromRGB(60, 64, 62)
+
+--------------------------------------------------------------------
+-- PANEL AUTOFARM
+--------------------------------------------------------------------
+
+local panel = mkFrame(
+    gui,
+    UDim2.fromOffset(290, 490),
+    UDim2.new(0, 16, 0.5, -245)
+)
+
+local title = mkLabel(
+    panel,
+    "Mushrooming Autofarm v3",
+    UDim2.new(1, -16, 0, 24),
+    UDim2.fromOffset(8, 5),
+    13
+)
+title.Font = Enum.Font.GothamBold
+
+local subtitle = mkLabel(
+    panel,
+    "Selecciona los hongos que quieres farmear",
+    UDim2.new(1, -16, 0, 18),
+    UDim2.fromOffset(8, 27),
+    9
+)
+subtitle.TextColor3 = Color3.fromRGB(145, 165, 150)
+
+local list = Instance.new("ScrollingFrame")
+list.Position = UDim2.fromOffset(8, 49)
+list.Size = UDim2.new(1, -16, 0, 270)
+list.BackgroundColor3 = Color3.fromRGB(31, 35, 33)
+list.BorderSizePixel = 0
+list.ScrollBarThickness = 5
+list.CanvasSize = UDim2.new(0, 0, 0, #MUSH * 29)
+list.Parent = panel
+corner(list, 7)
+
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 3)
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.Parent = list
+
+for i, m in ipairs(MUSH) do
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1, -8, 0, 26)
+    b.BackgroundColor3 = OFF
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 10
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.LayoutOrder = i
+    b.Parent = list
+    corner(b, 6)
+
+    local function refresh()
+        b.Text = (selected[m.key] and "[x] " or "[  ] ")
+            .. m.label
+        b.BackgroundColor3 = selected[m.key] and ON or OFF
+    end
+
+    refresh()
+
+    b.Activated:Connect(function()
+        selected[m.key] = not selected[m.key]
+        refresh()
+    end)
+end
+
+local status = mkLabel(
+    panel,
+    "Buscando hongos...",
+    UDim2.new(1, -16, 0, 45),
+    UDim2.fromOffset(8, 324),
+    10
+)
+status.TextWrapped = true
+status.TextYAlignment = Enum.TextYAlignment.Top
+status.TextColor3 = Color3.fromRGB(165, 185, 170)
+
+local function setStatus(t)
+    status.Text = t
+end
+
+local toggle = mkButton(
+    panel,
+    "Detener",
+    UDim2.fromOffset(8, 374),
+    UDim2.new(0.5, -12, 0, 28),
+    Color3.fromRGB(96, 48, 48)
+)
+
+local dbgBtn = mkButton(
+    panel,
+    "Debug GUI",
+    UDim2.new(0.5, 4, 0, 374),
+    UDim2.new(0.5, -12, 0, 28),
+    Color3.fromRGB(50, 56, 80)
+)
+
+local copyDetail = mkButton(
+    panel,
+    "Copiar detalle",
+    UDim2.fromOffset(8, 409),
+    UDim2.new(1, -16, 0, 28),
+    Color3.fromRGB(55, 75, 95)
+)
+
+toggle.Activated:Connect(function()
+    state.running = not state.running
+
+    toggle.Text = state.running and "Detener" or "Reanudar"
+    toggle.BackgroundColor3 = state.running
+        and Color3.fromRGB(96, 48, 48) or ON
+
+    if not state.running then
+        stopWalk()
+    end
+end)
+
+--------------------------------------------------------------------
+-- ARRASTRAR PANELES
+--------------------------------------------------------------------
+
+local function makeDraggable(frame, handle)
+    local dragging = false
+    local dragStart, startPos
+
+    handle.Active = true
+
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+
+    table.insert(conns, UIS.InputChanged:Connect(function(input)
+        if dragging and (
+            input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch
+        ) then
+            local d = input.Position - dragStart
+
+            frame.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + d.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + d.Y
+            )
+        end
+    end))
+end
+
+makeDraggable(panel, title)
+
+--------------------------------------------------------------------
+-- PANEL CONTADOR
+--------------------------------------------------------------------
+
+local counterPanel = mkFrame(
+    gui,
+    UDim2.fromOffset(300, 310),
+    UDim2.new(0, 320, 0.5, -155)
+)
+
+local counterTitle = mkLabel(
+    counterPanel,
+    "MushCount — Contador en vivo",
+    UDim2.new(1, -16, 0, 25),
+    UDim2.fromOffset(8, 5),
+    12
+)
+counterTitle.Font = Enum.Font.GothamBold
+
+local counterList = Instance.new("ScrollingFrame")
+counterList.Position = UDim2.fromOffset(8, 34)
+counterList.Size = UDim2.new(1, -16, 0, 260)
+counterList.BackgroundColor3 = Color3.fromRGB(31, 35, 33)
+counterList.BorderSizePixel = 0
+counterList.ScrollBarThickness = 5
+counterList.CanvasSize = UDim2.new(0, 0, 0, #MUSH * 28)
+counterList.Parent = counterPanel
+corner(counterList, 7)
+
+local counterLayout = Instance.new("UIListLayout")
+counterLayout.Padding = UDim.new(0, 2)
+counterLayout.SortOrder = Enum.SortOrder.LayoutOrder
+counterLayout.Parent = counterList
+
+local counterLabels = {}
+
+for i, m in ipairs(MUSH) do
+    local l = mkLabel(
+        counterList,
+        m.label .. ": 0",
+        UDim2.new(1, -10, 0, 25),
+        UDim2.fromOffset(5, 0),
+        10
+    )
+    l.LayoutOrder = i
+    counterLabels[m.key] = l
+end
+
+makeDraggable(counterPanel, counterTitle)
+
+--------------------------------------------------------------------
+-- CONTADOR Y DISTANCIAS
+--------------------------------------------------------------------
+
+local latestSnapshot = {}
+
+local function snapshot()
+    local counts = {}
+    local nearest = {}
+    local root = getRoot()
+
+    for _, m in ipairs(MUSH) do
+        counts[m.key] = 0
+    end
+
+    for inst, k in pairs(found) do
+        if not inst.Parent or not inst:IsDescendantOf(Workspace) then
+            found[inst] = nil
+        else
+            counts[k] = (counts[k] or 0) + 1
+
+            local p = getPos(inst)
+
+            if root and p then
+                local d = (root.Position - p).Magnitude
+                local current = nearest[k]
+
+                if not current or d < current.distance then
+                    nearest[k] = {
+                        distance = d,
+                        position = p,
+                        instance = inst,
+                        direction = getDirection(root.Position, p),
+                    }
+                end
+            end
+        end
+    end
+
+    return counts, nearest
+end
+
+local function updateCounter()
+    local counts, nearest = snapshot()
+    latestSnapshot = nearest
+
+    for _, m in ipairs(MUSH) do
+        local amount = counts[m.key] or 0
+        local info = nearest[m.key]
+
+        if info then
+            counterLabels[m.key].Text = string.format(
+                "%s: %d  |  %dm  |  %s",
+                m.label,
+                amount,
+                math.floor(info.distance),
+                info.direction
+            )
+        else
+            counterLabels[m.key].Text = string.format(
+                "%s: %d  |  --",
+                m.label,
+                amount
+            )
+        end
+    end
+end
+
+task.spawn(function()
+    while state.alive do
+        updateCounter()
+        task.wait(CONFIG.counterEvery)
+    end
+end)
+
+--------------------------------------------------------------------
+-- COPIAR DETALLE
+--------------------------------------------------------------------
+
+local function copyText(text)
+    if setclipboard then
+        local ok = pcall(setclipboard, text)
+        return ok
+    end
+    return false
+end
+
+copyDetail.Activated:Connect(function()
+    local lines = {}
+    local root = getRoot()
+
+    table.insert(lines, "=== MUSHCOUNT DETALLE ===")
+
+    for _, m in ipairs(MUSH) do
+        table.insert(lines, "")
+        table.insert(lines, m.label)
+
+        local foundAny = false
+
+        for inst, k in pairs(found) do
+            if k == m.key and inst.Parent then
+                foundAny = true
+
+                local p = getPos(inst)
+                local extra = ""
+
+                if p and root then
+                    local d = (root.Position - p).Magnitude
+                    extra = string.format(
+                        " | %.1fm | %s",
+                        d,
+                        getDirection(root.Position, p)
+                    )
+                elseif p then
+                    extra = string.format(
+                        " | Pos %.1f, %.1f, %.1f",
+                        p.X, p.Y, p.Z
+                    )
+                end
+
+                table.insert(lines,
+                    inst:GetFullName() .. extra
+                )
+            end
+        end
+
+        if not foundAny then
+            table.insert(lines, "Sin objetos cargados")
+        end
+    end
+
+    local result = table.concat(lines, "\n")
+
+    if copyText(result) then
+        setStatus("Detalle copiado al portapapeles.")
+    else
+        setStatus("No se pudo copiar el detalle.")
+    end
+end)
+
+--------------------------------------------------------------------
+-- BUSCADOR WORKSPACE
+--------------------------------------------------------------------
+
+local searchPanel = mkFrame(
+    gui,
+    UDim2.fromOffset(300, 145),
+    UDim2.new(0, 320, 0.5, 165)
+)
+
+local searchTitle = mkLabel(
+    searchPanel,
+    "Buscador de Workspace",
+    UDim2.new(1, -16, 0, 23),
+    UDim2.fromOffset(8, 5),
+    12
+)
+searchTitle.Font = Enum.Font.GothamBold
+
+local searchBox = Instance.new("TextBox")
+searchBox.Position = UDim2.fromOffset(8, 34)
+searchBox.Size = UDim2.new(1, -16, 0, 28)
+searchBox.BackgroundColor3 = Color3.fromRGB(43, 48, 45)
+searchBox.TextColor3 = Color3.new(1, 1, 1)
+searchBox.PlaceholderColor3 = Color3.fromRGB(155, 165, 158)
+searchBox.PlaceholderText = "Ejemplo: root, sacred, hallow..."
+searchBox.Font = Enum.Font.Gotham
+searchBox.TextSize = 11
+searchBox.ClearTextOnFocus = false
+searchBox.Text = ""
+searchBox.Parent = searchPanel
+corner(searchBox, 6)
+
+local searchButton = mkButton(
+    searchPanel,
+    "Buscar y copiar resultados",
+    UDim2.fromOffset(8, 69),
+    UDim2.new(1, -16, 0, 28),
+    Color3.fromRGB(55, 75, 95)
+)
+
+local searchStatus = mkLabel(
+    searchPanel,
+    "Busca nombres y textos de prompts.",
+    UDim2.new(1, -16, 0, 32),
+    UDim2.fromOffset(8, 101),
+    9
+)
+searchStatus.TextWrapped = true
+searchStatus.TextColor3 = Color3.fromRGB(160, 180, 165)
+
+local function searchWorkspace(query)
+    query = norm(query)
+
+    if query == "" then
+        searchStatus.Text = "Escribe algo para buscar."
+        return
+    end
+
+    local results = {}
+    local total = 0
+
+    for _, inst in ipairs(Workspace:GetDescendants()) do
+        local matched = false
+        local name = norm(inst.Name)
+
+        if string.find(name, query, 1, true) then
+            matched = true
+        end
+
+        if not matched and inst:IsA("ProximityPrompt") then
+            local a = norm(inst.ActionText)
+            local o = norm(inst.ObjectText)
+
+            if string.find(a, query, 1, true)
+                or string.find(o, query, 1, true) then
+                matched = true
+            end
+        end
+
+        if matched then
+            total += 1
+
+            if #results < 300 then
+                local p = getPos(inst)
+
+                local positionText = ""
+                if p then
+                    positionText = string.format(
+                        " | Pos(%.1f, %.1f, %.1f)",
+                        p.X, p.Y, p.Z
+                    )
+                end
+
+                results[#results + 1] =
+                    inst.ClassName .. " | "
+                    .. inst:GetFullName()
+                    .. positionText
+            end
+        end
+    end
+
+    local output = table.concat(results, "\n")
+
+    if total == 0 then
+        output = "No se encontraron coincidencias para: " .. query
+    end
+
+    copyText(output)
+
+    searchStatus.Text = string.format(
+        "%d resultados encontrados. Copiados al portapapeles.",
+        total
+    )
+end
+
+searchButton.Activated:Connect(function()
+    searchWorkspace(searchBox.Text)
+end)
+
+searchBox.FocusLost:Connect(function(enterPressed)
+    if enterPressed then
+        searchWorkspace(searchBox.Text)
+    end
+end)
+
+makeDraggable(searchPanel, searchTitle)
+
+--------------------------------------------------------------------
+-- DEBUG GUI
+--------------------------------------------------------------------
+
+local ZONE_KEYS = {
+    "gold", "perfect", "sweet",
+    "target", "zone", "hit"
+}
+
+local MARK_KEYS = {
+    "marker", "cursor", "indicator",
+    "needle", "pointer", "slider",
+    "arrow", "knob", "handle"
+}
+
+local function nameIdx(inst, keys)
+    local n = string.lower(inst.Name)
+
+    for i, k in ipairs(keys) do
+        if string.find(n, k, 1, true) then
+            return i
+        end
+    end
+end
+
+local function isShown(g)
+    local cur = g
+
+    while cur and cur ~= PlayerGui do
+        if cur:IsA("GuiObject") and not cur.Visible then
+            return false
+        end
+
+        if cur:IsA("ScreenGui") and not cur.Enabled then
+            return false
+        end
+
+        cur = cur.Parent
+    end
+
+    return cur == PlayerGui
+end
+
+local function sharedRoot(z, m)
+    local a = z.Parent
+
+    for _ = 1, 4 do
+        if not a or a == PlayerGui then
+            return nil
+        end
+
+        if m:IsDescendantOf(a) then
+            return a
+        end
+
+        a = a.Parent
+    end
+end
+
+local function findBar()
+    local zones, marks = {}, {}
+
+    for _, d in ipairs(PlayerGui:GetDescendants()) do
+        if d:IsA("GuiObject")
+            and not d:IsDescendantOf(gui)
+            and d.AbsoluteSize.X > 0
+            and d.AbsoluteSize.Y > 0
+            and isShown(d) then
+
+            local zi = nameIdx(d, ZONE_KEYS)
+            local mi = nameIdx(d, MARK_KEYS)
+
+            if zi then
+                zones[#zones + 1] = {obj = d, p = zi}
+            end
+
+            if mi then
+                marks[#marks + 1] = d
+            end
+        end
+    end
+
+    table.sort(zones, function(a, b)
+        return a.p < b.p
+    end)
+
+    for _, z in ipairs(zones) do
+        for _, m in ipairs(marks) do
+            if m ~= z.obj then
+                local root = sharedRoot(z.obj, m)
+
+                if root then
+                    print(("[MushFarm] barra: zona=%s marcador=%s"):format(
+                        z.obj:GetFullName(),
+                        m:GetFullName()
+                    ))
+
+                    return {
+                        zone = z.obj,
+                        marker = m,
+                        root = root
+                    }
+                end
+            end
+        end
+    end
+end
+
+local function dumpGui()
+    local lines = {}
+
+    for _, d in ipairs(PlayerGui:GetDescendants()) do
+        if d:IsA("GuiObject")
+            and not d:IsDescendantOf(gui)
+            and isShown(d)
+            and #lines < 600 then
+
+            lines[#lines + 1] = ("%s | %s | pos(%d,%d) size(%d,%d)"):format(
+                d.ClassName,
+                (d:GetFullName():gsub("^.-PlayerGui%.", "")),
+                d.AbsolutePosition.X,
+                d.AbsolutePosition.Y,
+                d.AbsoluteSize.X,
+                d.AbsoluteSize.Y
+            )
+        end
+    end
+
+    local text = table.concat(lines, "\n")
+    print("=== MushFarm GUI dump ===\n" .. text)
+
+    copyText(text)
+    setStatus(("GUI copiada (%d líneas)."):format(#lines))
+end
+
+dbgBtn.Activated:Connect(dumpGui)
+
+local function barAlive(bar)
+    return bar.marker.Parent
+        and bar.zone.Parent
+        and isShown(bar.marker)
+        and isShown(bar.zone)
+end
+
+local function inGold(bar)
+    local z, m = bar.zone, bar.marker
+    local zp, zs = z.AbsolutePosition, z.AbsoluteSize
+    local mc = m.AbsolutePosition + m.AbsoluteSize / 2
+
+    local now = os.clock()
+    local vel = Vector2.zero
+
+    if bar.last then
+        local dt = now - bar.lastT
+        if dt > 0 then
+            vel = (mc - bar.last) / dt
+        end
+    end
+
+    bar.last = mc
+    bar.lastT = now
+    mc = mc + vel * CONFIG.lead
+
+    local pad = CONFIG.goldPad
+
+    if zs.X >= zs.Y then
+        return mc.X >= zp.X + zs.X * pad
+            and mc.X <= zp.X + zs.X * (1 - pad)
+    else
+        return mc.Y >= zp.Y + zs.Y * pad
+            and mc.Y <= zp.Y + zs.Y * (1 - pad)
+    end
+end
+
+--------------------------------------------------------------------
+-- OBJETIVO MÁS CERCANO
+--------------------------------------------------------------------
+
+local function nearestTarget()
+    local root = getRoot()
+    if not root then return nil end
+
+    local now = os.clock()
+    local best, bestK, bestD
+
+    for inst, k in pairs(found) do
+        if not inst.Parent or not inst:IsDescendantOf(Workspace) then
+            found[inst] = nil
+
+        elseif selected[k]
+            and not (blacklist[inst] and blacklist[inst] > now) then
+
+            local p = getPos(inst)
+
+            if p then
+                local d = (root.Position - p).Magnitude
+
+                if not bestD or d < bestD then
+                    best, bestK, bestD = inst, k, d
+                end
+            end
+        end
+    end
+
+    return best, bestK
+end
+
+--------------------------------------------------------------------
+-- CAMINAR
+--------------------------------------------------------------------
+
+local function walkTo(inst, reach)
+    local deadline = os.clock() + CONFIG.walkTimeout
+    local lastDist = math.huge
+    local stuckSince = os.clock()
+
+    while state.alive and state.running
+        and os.clock() < deadline do
+
+        local root, hum = getRoot(), getHum()
+        local pos = getPos(inst)
+
+        if not root or not hum or not pos or not inst.Parent then
+            return false
+        end
+
+        local dist = (root.Position - pos).Magnitude
+
+        if dist <= reach then
+            stopWalk()
+            return true
+        end
+
+        hum:MoveTo(pos)
+
+        if dist < lastDist - 0.4 then
+            lastDist = dist
+            stuckSince = os.clock()
+
+        elseif os.clock() - stuckSince > CONFIG.stuckAfter then
+            hum.Jump = true
+
+            local side = (math.random() > 0.5) and 1 or -1
+
+            hum:MoveTo(
+                root.Position + root.CFrame.RightVector * (6 * side)
+            )
+
+            task.wait(0.3)
+            stuckSince = os.clock()
+        end
+
+        task.wait(0.12)
+    end
+
+    stopWalk()
+
+    local root, pos = getRoot(), getPos(inst)
+
+    return root and pos
+        and (root.Position - pos).Magnitude <= reach + 3
+end
+
+--------------------------------------------------------------------
+-- CORTAR
+--------------------------------------------------------------------
+
+local function startCut(inst)
+    local root, pos = getRoot(), getPos(inst)
+    if not root or not pos then return nil end
+
+    root.CFrame = CFrame.new(
+        root.Position,
+        Vector3.new(pos.X, root.Position.Y, pos.Z)
+    )
+
+    task.wait(0.15)
+
+    local prompt = inst:FindFirstChildWhichIsA(
+        "ProximityPrompt",
+        true
+    )
+
+    if prompt and prompt.Enabled then
+        if fireproximityprompt then
+            pcall(fireproximityprompt, prompt)
+        else
+            pcall(function()
+                prompt:InputHoldBegin()
+                task.wait((prompt.HoldDuration or 0) + 0.05)
+                prompt:InputHoldEnd()
+            end)
+        end
+
+        return "prompt"
+    end
+
+    local sp, onScreen =
+        Workspace.CurrentCamera:WorldToScreenPoint(pos)
+
+    if onScreen then
+        clickAt(math.floor(sp.X), math.floor(sp.Y))
+    end
+
+    return "click"
+end
+
+local function cutLoop(inst)
+    local t0 = os.clock()
+    local bar, sawBar, clicks = nil, false, 0
+
+    local nextAllowed = t0 + rnd(CONFIG.firstClickDelay)
+    local blindFrom = t0 + CONFIG.promptWait
+
+    while state.alive and state.running
+        and os.clock() - t0 < CONFIG.cutTimeout do
+
+        if not inst.Parent
+            or not inst:IsDescendantOf(Workspace) then
+            return true
+        end
+
+        if bar and not barAlive(bar) then
+            bar = nil
+
+            if clicks > 0 then
+                task.wait(0.3)
+                return true
+            end
+        end
+
+        if not bar then
+            bar = findBar()
+            if bar then
+                sawBar = true
+            end
+        end
+
+        local gold = bar and inGold(bar)
+        local now = os.clock()
+
+        if now >= nextAllowed then
+            if bar then
+                if gold then
+                    clickAt(guiPoint(bar.root))
+                    clicks += 1
+                    nextAllowed = now + CONFIG.clickGap
+
+                    setStatus(("Cortando %s | clic %d en zona dorada"):format(
+                        inst.Name,
+                        clicks
+                    ))
+                end
+
+            elseif now >= blindFrom and not sawBar then
+                clickAt(screenCenter())
+                clicks += 1
+                nextAllowed = now + rnd(CONFIG.fallbackGap)
+
+                setStatus(("Cortando %s | clic %d (sin barra)"):format(
+                    inst.Name,
+                    clicks
+                ))
+            end
+        end
+
+        RunService.Heartbeat:Wait()
+    end
+
+    return not inst.Parent
+        or not inst:IsDescendantOf(Workspace)
+end
+
+local function reachFor(inst)
+    local prompt = inst:FindFirstChildWhichIsA(
+        "ProximityPrompt",
+        true
+    )
+
+    if prompt then
+        return math.max(
+            3,
+            math.min(prompt.MaxActivationDistance - 1.5, 10)
+        )
+    end
+
+    return CONFIG.reachDist
+end
+
+--------------------------------------------------------------------
+-- BUCLE PRINCIPAL AUTOFARM
+--------------------------------------------------------------------
+
+task.spawn(function()
+    while state.alive do
+        if state.running then
+            local hum = getHum()
+
+            if hum and hum.WalkSpeed ~= CONFIG.walkSpeed then
+                pcall(function()
+                    hum.WalkSpeed = CONFIG.walkSpeed
+                end)
+            end
+
+            local anySelected = false
+
+            for _, m in ipairs(MUSH) do
+                if selected[m.key] then
+                    anySelected = true
+                    break
+                end
+            end
+
+            if not anySelected then
+                setStatus("Elige al menos un hongo.")
+
+            else
+                local target = nearestTarget()
+
+                if target then
+                    setStatus(("Yendo a %s | %d recogidos"):format(
+                        target.Name,
+                        state.picks
+                    ))
+
+                    local ok = walkTo(target, reachFor(target))
+
+                    if ok and target.Parent then
+                        setStatus("Cortando " .. target.Name)
+
+                        local mode = startCut(target)
+                        local done = mode and cutLoop(target)
+
+                        if done then
+                            state.picks += 1
+                            blacklist[target] = os.clock() + 5
+
+                            setStatus(("Hecho | %d recogidos"):format(
+                                state.picks
+                            ))
+                        else
+                            blacklist[target] =
+                                os.clock() + CONFIG.blacklistFor
+
+                            setStatus(
+                                "No se pudo cortar. Siguiente objetivo."
+                            )
+                        end
+                    else
+                        if target.Parent then
+                            blacklist[target] =
+                                os.clock() + CONFIG.blacklistFor
+                        end
+
+                        setStatus("No llegué o desapareció. Siguiente.")
+                    end
+
+                else
+                    local hints = {}
+
+                    for _, m in ipairs(MUSH) do
+                        if selected[m.key] then
+                            hints[#hints + 1] =
+                                m.label .. ": " .. m.hint
+                        end
+                    end
+
+                    setStatus(
+                        "Sin objetivos.\n" .. table.concat(hints, " | ")
+                    )
+                end
+            end
+
+            task.wait(CONFIG.scanEvery)
+
+        else
+            setStatus(("Pausado | %d recogidos"):format(state.picks))
+            task.wait(0.3)
+        end
+    end
+end)
+
+--------------------------------------------------------------------
+-- LIMPIEZA
+--------------------------------------------------------------------
+
+getgenv().MushFarm = function()
+    state.alive = false
+    state.running = false
+
+    for _, c in ipairs(conns) do
+        pcall(function()
+            c:Disconnect()
+        end)
+    end
+
+    stopWalk()
+
+    if gui then
+        gui:Destroy()
+    end
+
+    getgenv().MushFarm = nil
+end
+
+print("[MushFarm] Autofarm + MushCount v3 iniciado.")
+
